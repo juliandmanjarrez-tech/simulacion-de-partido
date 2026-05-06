@@ -1,0 +1,1151 @@
+"""
+=============================================================================
+SIMULADOR DE PARTIDO DE FÚTBOL CON MAPAS DE CALOR Y EVENTOS DISCRETOS
+=============================================================================
+FUNDAMENTO MATEMÁTICO — MODELO DE MOVIMIENTO:
+  Cada jugador sigue un sistema de EDOs deterministas por rol:
+
+      dx/dt = k1·(xb - x) + k2·(xd - x)
+      dy/dt = k1·(yb - y) + k2·(yd - y)
+
+  Donde:
+    - (x, y)   : posición actual del jugador
+    - (xb, yb) : posición del balón
+    - (xd, yd) : posición objetivo táctica (varía según el rol)
+    - k1       : constante de influencia del balón
+    - k2       : constante de influencia de la estrategia táctica
+
+  Comportamiento por rol:
+    - Delantero : xd = arco rival  (persecución del balón + avance al arco rival)
+    - Defensa   : xd = arco propio (persecución del balón + protección defensiva)
+    - Portero   : dx/dt = 0,  dy/dt = k·(yb − y)  (solo movimiento lateral)
+
+  Integración numérica: método de Euler (primer orden)
+      x(t+dt) = x(t) + (dx/dt)·dt
+
+  El mapa de calor se genera con KDE gaussiano, cuya función kernel es
+  solución de la ecuación del calor:
+      ∂u/∂t = α·∇²u
+
+MODELO DE EVENTOS DISCRETOS (inspirado en LEM — Mendes-Neves et al., 2024):
+  Inspirado en el Large Events Model (LEM), el partido se representa como
+  una secuencia de eventos discretos E_1, E_2, ..., E_n. Cada evento
+  tiene un tipo (pase, tiro, falta, etc.) y ocurre en una posición (x, y).
+
+  El estado del partido G_i se define como:
+      G_i = (tipo_evento, minuto, x, y, es_gol, marcador_local, marcador_visit)
+
+  Las transiciones entre tipos de evento se modelan mediante una cadena de
+  Markov con matriz de probabilidades calibrada con la distribución del
+  dataset Wyscout (Fig. 4 del paper):
+      P(E_{i+1} | E_i) = matriz de transición
+
+MODELO xG (Expected Goals):
+  La probabilidad de gol desde posición (x, y) sigue un modelo logístico
+  basado en distancia al arco y ángulo de tiro, calibrado con los valores
+  reportados en el paper (Fig. 9). Solo se aplica a eventos de tipo "tiro".
+
+      P(gol | x, y) = σ(β_0 + β_dist·dist + β_ang·ángulo)
+
+  donde σ es la función sigmoide y la distancia/ángulo se miden desde
+  el punto central del arco rival.
+=============================================================================
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+from matplotlib.colors import LinearSegmentedColormap
+from scipy.stats import gaussian_kde
+from scipy.ndimage import gaussian_filter
+import matplotlib.gridspec as gridspec
+from matplotlib.patches import FancyArrowPatch
+import warnings
+import os
+warnings.filterwarnings('ignore')
+
+# Crear directorio de salida
+OUTPUT_DIR = os.path.join(os.path.dirname(__file__), 'outputs')
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ─── PARÁMETROS DEL CAMPO ────────────────────────────────────────────────────
+CAMPO_X = 105.0   # metros
+CAMPO_Y = 68.0    # metros
+
+# ─── PARÁMETROS DE SIMULACIÓN ────────────────────────────────────────────────
+DT        = 0.2      # paso de tiempo (segundos)
+T_TOTAL   = 2700     # duración simulación (segundos = 45 min)
+N_STEPS   = int(T_TOTAL / DT)
+
+# ─── MODELO DE EVENTOS DISCRETOS (LEM — Mendes-Neves et al., 2024) ──────────
+TIPOS_EVENTO = [
+    "pase_simple",
+    "duelo_suelo",
+    "toque",
+    "duelo_aéreo",
+    "pase_alto",
+    "pase_cabeza",
+    "tiro",
+    "corner",
+    "falta",
+    "despeje",
+    "tiro_libre",
+    "centro",
+    "saque_portería",
+]
+
+FREQ_EVENTO = np.array([0.41, 0.18, 0.057, 0.052, 0.042, 0.030,
+                         0.014, 0.006, 0.016, 0.018, 0.015, 0.020, 0.010])
+FREQ_EVENTO = FREQ_EVENTO / FREQ_EVENTO.sum()
+
+_T = np.array([
+    [0.40, 0.15, 0.10, 0.04, 0.06, 0.03, 0.04, 0.01, 0.05, 0.04, 0.03, 0.04, 0.01],
+    [0.30, 0.20, 0.10, 0.08, 0.05, 0.03, 0.05, 0.02, 0.07, 0.05, 0.02, 0.02, 0.01],
+    [0.45, 0.15, 0.05, 0.03, 0.05, 0.03, 0.06, 0.01, 0.05, 0.04, 0.03, 0.04, 0.01],
+    [0.20, 0.10, 0.05, 0.15, 0.08, 0.10, 0.08, 0.03, 0.06, 0.10, 0.02, 0.02, 0.01],
+    [0.35, 0.12, 0.08, 0.10, 0.05, 0.05, 0.06, 0.02, 0.06, 0.06, 0.02, 0.02, 0.01],
+    [0.20, 0.10, 0.05, 0.20, 0.05, 0.05, 0.15, 0.02, 0.05, 0.08, 0.02, 0.02, 0.01],
+    [0.05, 0.05, 0.02, 0.05, 0.02, 0.02, 0.02, 0.03, 0.03, 0.30, 0.02, 0.02, 0.37],
+    [0.10, 0.10, 0.03, 0.30, 0.05, 0.15, 0.10, 0.02, 0.05, 0.05, 0.02, 0.02, 0.01],
+    [0.10, 0.05, 0.02, 0.03, 0.03, 0.02, 0.03, 0.05, 0.02, 0.05, 0.55, 0.03, 0.02],
+    [0.35, 0.12, 0.08, 0.05, 0.10, 0.03, 0.04, 0.02, 0.04, 0.05, 0.03, 0.05, 0.04],
+    [0.15, 0.08, 0.03, 0.10, 0.04, 0.05, 0.20, 0.05, 0.04, 0.10, 0.02, 0.08, 0.06],
+    [0.15, 0.10, 0.03, 0.20, 0.04, 0.08, 0.15, 0.03, 0.05, 0.08, 0.02, 0.04, 0.03],
+    [0.40, 0.10, 0.05, 0.05, 0.10, 0.03, 0.05, 0.02, 0.04, 0.05, 0.03, 0.05, 0.03],
+])
+MATRIZ_TRANSICION = _T / _T.sum(axis=1, keepdims=True)
+
+TIEMPO_ENTRE_EVENTO = {
+    "pase_simple": 4, "duelo_suelo": 3, "toque": 2, "duelo_aéreo": 4,
+    "pase_alto": 5, "pase_cabeza": 3, "tiro": 5, "corner": 8,
+    "falta": 6, "despeje": 3, "tiro_libre": 10, "centro": 4, "saque_portería": 8,
+}
+
+ZONA_EVENTO_X = {
+    "pase_simple": (0.1, 0.9), "duelo_suelo": (0.2, 0.8), "toque": (0.1, 0.9),
+    "duelo_aéreo": (0.2, 0.8), "pase_alto": (0.1, 0.7), "pase_cabeza": (0.3, 0.9),
+    "tiro": (0.70, 0.95),
+    "corner": (0.90, 1.00), "falta": (0.15, 0.85), "despeje": (0.05, 0.40),
+    "tiro_libre": (0.40, 0.90), "centro": (0.65, 0.95), "saque_portería": (0.0, 0.15),
+}
+
+# ─── MODELO xG ───────────────────────────────────────────────────────────────
+
+def calcular_xg(x_metros, y_metros):
+    arco_x = CAMPO_X
+    arco_y = CAMPO_Y / 2
+    dist = np.sqrt((arco_x - x_metros)**2 + (arco_y - y_metros)**2)
+    dist = max(dist, 1.0)
+    semi_porteria = 3.66
+    angulo = np.arctan2(semi_porteria * arco_x, dist**2 - semi_porteria**2 + 1e-6)
+    angulo = max(angulo, 0.0)
+    beta0, beta1, beta2 = 0.80, -0.12, 1.50
+    logit = beta0 + beta1 * dist + beta2 * angulo
+    xg = 1.0 / (1.0 + np.exp(-logit))
+    return float(np.clip(xg, 0.001, 0.70))
+
+
+# ─── CLASE ESTADO DE PARTIDO ──────────────────────────────────────────────────
+
+class EstadoPartido:
+    def __init__(self, duracion_minutos=90):
+        self.minuto          = 0.0
+        self.marcador_local  = 0
+        self.marcador_visit  = 0
+        self.duracion        = duracion_minutos
+        self.posesion_local  = True
+        idx_inicial = TIPOS_EVENTO.index("pase_simple")
+        self.idx_evento_actual = idx_inicial
+        self.tipo_evento_actual = TIPOS_EVENTO[idx_inicial]
+        self.x_norm = 50.0
+        self.y_norm = 50.0
+        self.historial_eventos  = []
+        self.historial_xg_local = []
+        self.historial_xg_visit = []
+        self.goles_local        = []
+        self.goles_visit        = []
+        self.conteo_eventos = {t: 0 for t in TIPOS_EVENTO}
+
+    def _posicion_evento(self, tipo):
+        x_min, x_max = ZONA_EVENTO_X.get(tipo, (0.1, 0.9))
+        x_new = np.random.uniform(x_min * 100, x_max * 100)
+        y_new = np.random.uniform(10, 90)
+        alpha = 0.45
+        x_new = alpha * self.x_norm + (1 - alpha) * x_new
+        y_new = alpha * self.y_norm + (1 - alpha) * y_new
+        return float(np.clip(x_new, 0, 100)), float(np.clip(y_new, 0, 100))
+
+    def _es_preciso(self, tipo):
+        accuracy_media = {
+            "pase_simple": 0.911, "duelo_suelo": 0.640, "toque": None,
+            "duelo_aéreo": 0.549, "pase_alto": 0.571, "pase_cabeza": 0.642,
+            "tiro": 0.356, "corner": 0.621, "falta": None,
+            "despeje": 0.205, "tiro_libre": 0.322, "centro": 0.313,
+            "saque_portería": 0.540,
+        }
+        p = accuracy_media.get(tipo, 0.5)
+        if p is None:
+            return None
+        return bool(np.random.rand() < p)
+
+    def siguiente_evento(self):
+        if self.minuto >= self.duracion:
+            return None
+        probs = MATRIZ_TRANSICION[self.idx_evento_actual]
+        idx_nuevo = int(np.random.choice(len(TIPOS_EVENTO), p=probs))
+        tipo_nuevo = TIPOS_EVENTO[idx_nuevo]
+        dt_evento = TIEMPO_ENTRE_EVENTO.get(tipo_nuevo, 4)
+        dt_evento *= np.random.exponential(1.0)
+        self.minuto = min(self.minuto + dt_evento / 60.0, self.duracion)
+        x_norm, y_norm = self._posicion_evento(tipo_nuevo)
+        self.x_norm = x_norm
+        self.y_norm = y_norm
+        if self.posesion_local:
+            x_m = x_norm / 100 * CAMPO_X
+        else:
+            x_m = (1 - x_norm / 100) * CAMPO_X
+        y_m = y_norm / 100 * CAMPO_Y
+        preciso = self._es_preciso(tipo_nuevo)
+        if tipo_nuevo in ("duelo_suelo", "duelo_aéreo", "despeje", "tiro_libre"):
+            if not preciso:
+                self.posesion_local = not self.posesion_local
+        elif tipo_nuevo == "tiro" and not preciso:
+            self.posesion_local = not self.posesion_local
+        xg    = None
+        es_gol = False
+        if tipo_nuevo == "tiro":
+            xg = calcular_xg(x_m, y_m)
+            es_gol = bool(np.random.rand() < xg)
+            if self.posesion_local:
+                self.historial_xg_local.append((x_m, y_m, xg))
+                if es_gol:
+                    self.marcador_local += 1
+                    self.goles_local.append(self.minuto)
+                    self.posesion_local = False
+            else:
+                self.historial_xg_visit.append((x_m, y_m, xg))
+                if es_gol:
+                    self.marcador_visit += 1
+                    self.goles_visit.append(self.minuto)
+                    self.posesion_local = True
+        evento = {
+            "minuto":   round(self.minuto, 2),
+            "tipo":     tipo_nuevo,
+            "x_norm":   round(x_norm, 1),
+            "y_norm":   round(y_norm, 1),
+            "x_m":      round(x_m, 1),
+            "y_m":      round(y_m, 1),
+            "preciso":  preciso,
+            "xg":       round(xg, 4) if xg is not None else None,
+            "es_gol":   es_gol,
+            "local":    self.posesion_local,
+            "marcador": f"{self.marcador_local}-{self.marcador_visit}",
+        }
+        self.historial_eventos.append(evento)
+        self.conteo_eventos[tipo_nuevo] += 1
+        self.idx_evento_actual = idx_nuevo
+        self.tipo_evento_actual = tipo_nuevo
+        return evento
+
+    def simular_partido_completo(self):
+        while self.minuto < self.duracion:
+            ev = self.siguiente_evento()
+            if ev is None:
+                break
+        return self.historial_eventos
+
+    def resumen(self):
+        n = len(self.historial_eventos)
+        tiros_l = len(self.historial_xg_local)
+        tiros_v = len(self.historial_xg_visit)
+        xg_l = sum(x[2] for x in self.historial_xg_local)
+        xg_v = sum(x[2] for x in self.historial_xg_visit)
+        return {
+            "total_eventos": n,
+            "marcador": f"{self.marcador_local}-{self.marcador_visit}",
+            "goles_local": self.marcador_local,
+            "goles_visit": self.marcador_visit,
+            "tiros_local": tiros_l,
+            "tiros_visit": tiros_v,
+            "xg_local": round(xg_l, 2),
+            "xg_visit": round(xg_v, 2),
+            "conteo_eventos": self.conteo_eventos,
+        }
+
+
+# ─── ROLES (solo los tres descritos en el informe) ───────────────────────────
+ROLES = {
+    "Portero":  {"k1": 0.80, "k2": 0.00, "sprint": 3,  "color": "#f5a623"},
+    "Defensa":  {"k1": 0.20, "k2": 0.55, "sprint": 5,  "color": "#4a90e2"},
+    "Delantero":{"k1": 0.55, "k2": 0.35, "sprint": 8,  "color": "#ff4444"},
+}
+
+# ─── TÁCTICA: 1 Portero + 2 Defensas + 2 Delanteros ─────────────────────────
+TACTICAS = {
+    "1-2-2": {
+        "descripcion": "1 Portero · 2 Defensas · 2 Delanteros",
+        "alineacion": [
+            ("Portero",    0.05,   0.50),
+            ("Defensa",    0.25,   0.35),
+            ("Defensa",    0.25,   0.65),
+            ("Delantero",  0.70,   0.38),
+            ("Delantero",  0.70,   0.62),
+        ]
+    },
+}
+
+NOMBRES_JUGADORES = ["García", "Martínez", "López", "Sánchez", "González"]
+
+
+# ─── CLASE JUGADOR ────────────────────────────────────────────────────────────
+
+class Jugador:
+    def __init__(self, nombre, rol, zona_x, zona_y, equipo="local"):
+        self.nombre = nombre
+        self.rol    = rol
+        self.equipo = equipo
+
+        if equipo == "local":
+            self.zona_ref = np.array([zona_x * CAMPO_X, zona_y * CAMPO_Y])
+        else:
+            self.zona_ref = np.array([(1 - zona_x) * CAMPO_X, zona_y * CAMPO_Y])
+
+        params = ROLES[rol]
+        self.k1     = params["k1"]
+        self.k2     = params["k2"]
+        self.sprint = params["sprint"]
+
+        if self.equipo == "local":
+            arco_rival  = np.array([CAMPO_X, CAMPO_Y / 2])
+            arco_propio = np.array([0.0,     CAMPO_Y / 2])
+        else:
+            arco_rival  = np.array([0.0,     CAMPO_Y / 2])
+            arco_propio = np.array([CAMPO_X, CAMPO_Y / 2])
+
+        rol_bajo = rol.lower()
+        if "delantero" in rol_bajo:
+            self.objetivo_tactico = arco_rival
+        elif "defensa" in rol_bajo:
+            self.objetivo_tactico = arco_propio
+        elif "portero" in rol_bajo:
+            self.objetivo_tactico = self.zona_ref
+        else:
+            self.objetivo_tactico = self.zona_ref
+
+        self.pos = self.zona_ref + np.random.randn(2) * 2.0
+        self.pos = np.clip(self.pos, [0, 0], [CAMPO_X, CAMPO_Y])
+        self.pos_balon = np.array([CAMPO_X / 2, CAMPO_Y / 2])
+        self.trayectoria_x = []
+        self.trayectoria_y = []
+        # ── Registro de snapshots ──────────────────────────────────────────
+        # Guardamos (step, pos_x, pos_y, balon_x, balon_y) en intervalos regulares
+        self.snapshots = []      # list of (step, x, y, bx, by)
+
+    def paso_euler(self, t, step):
+        """
+        Integración numérica por método de Euler.
+
+        Modelo EDO por rol:
+          - Delantero : dx/dt = k1(xb-x) + k2(xarco_rival-x)
+          - Defensa   : dx/dt = k1(xb-x) + k2(xarco_propio-x)
+          - Portero   : dx/dt = 0,  dy/dt = k1(yb-y)
+        """
+        xb, yb = self.pos_balon
+        xd, yd = self.objetivo_tactico
+        x,  y  = self.pos
+
+        if "portero" in self.rol.lower():
+            dx = 0.0
+            dy = self.k1 * (yb - y)
+        else:
+            dx = self.k1 * (xb - x) + self.k2 * (xd - x)
+            dy = self.k1 * (yb - y) + self.k2 * (yd - y)
+
+        speed = np.sqrt(dx**2 + dy**2)
+        if speed > self.sprint:
+            factor = self.sprint / speed
+            dx *= factor
+            dy *= factor
+
+        dx += np.random.randn() * 0.3
+        dy += np.random.randn() * 0.3
+        self.pos[0] += dx * DT
+        self.pos[1] += dy * DT
+        self.pos[0] = np.clip(self.pos[0], 0, CAMPO_X)
+        self.pos[1] = np.clip(self.pos[1], 0, CAMPO_Y)
+        self.trayectoria_x.append(self.pos[0])
+        self.trayectoria_y.append(self.pos[1])
+
+        # Guardar snapshot cada ~50 pasos (~10 segundos simulados)
+        if step % 50 == 0:
+            self.snapshots.append((
+                step,
+                float(self.pos[0]), float(self.pos[1]),
+                float(self.pos_balon[0]), float(self.pos_balon[1])
+            ))
+
+
+# ─── SIMULACIÓN ──────────────────────────────────────────────────────────────
+
+def simular_partido(nombre_tactica="1-2-2"):
+    tactica = TACTICAS[nombre_tactica]
+    jugadores = []
+    for i, (rol, zx, zy) in enumerate(tactica["alineacion"]):
+        nombre = NOMBRES_JUGADORES[i]
+        j = Jugador(nombre, rol, zx, zy, equipo="local")
+        jugadores.append(j)
+
+    print(f"\n  Simulando {T_TOTAL//60} minutos con táctica {nombre_tactica}...")
+    print(f"  Modelo EDO | dt={DT}s | {N_STEPS:,} pasos por jugador")
+
+    pos_balon = np.array([CAMPO_X / 2, CAMPO_Y / 2])
+    vel_balon = np.random.randn(2) * 2.0
+    jugador_con_balon = np.random.randint(len(jugadores))
+
+    for step in range(N_STEPS):
+        t = step * DT
+
+        j_actual = jugadores[jugador_con_balon]
+        dir_a_jugador = j_actual.pos - pos_balon
+        vel_balon = vel_balon * 0.85 + dir_a_jugador * 0.15 + np.random.randn(2) * 1.5
+        spd = np.linalg.norm(vel_balon)
+        if spd > 15.0:
+            vel_balon = vel_balon / spd * 15.0
+        pos_balon = pos_balon + vel_balon * DT
+        pos_balon = np.clip(pos_balon, [0, 0], [CAMPO_X, CAMPO_Y])
+
+        if step % 20 == 0:
+            dists = [np.linalg.norm(j.pos - pos_balon) for j in jugadores]
+            pesos = np.array([1.0 / (d + 1.0) for d in dists])
+            pesos /= pesos.sum()
+            jugador_con_balon = int(np.random.choice(len(jugadores), p=pesos))
+
+        for j in jugadores:
+            j.pos_balon = pos_balon.copy()
+            j.paso_euler(t, step)
+
+    return jugadores, tactica
+
+
+# ─── DIBUJAR CAMPO ───────────────────────────────────────────────────────────
+
+def dibujar_campo(ax, alpha_lines=0.6):
+    ax.set_facecolor('#1a472a')
+    lc = 'white'
+    lw = 1.5
+    rect = patches.Rectangle((0,0), CAMPO_X, CAMPO_Y,
+                               linewidth=lw, edgecolor=lc, facecolor='none', alpha=alpha_lines)
+    ax.add_patch(rect)
+    ax.plot([CAMPO_X/2, CAMPO_X/2], [0, CAMPO_Y], color=lc, lw=lw, alpha=alpha_lines)
+    circulo = plt.Circle((CAMPO_X/2, CAMPO_Y/2), 9.15,
+                          color=lc, fill=False, lw=lw, alpha=alpha_lines)
+    ax.add_patch(circulo)
+    ax.plot(CAMPO_X/2, CAMPO_Y/2, 'o', color=lc, ms=2, alpha=alpha_lines)
+    for x0 in [0, CAMPO_X - 16.5]:
+        rect_a = patches.Rectangle((x0, (CAMPO_Y-40.32)/2), 16.5, 40.32,
+                                    lw=lw, edgecolor=lc, facecolor='none', alpha=alpha_lines)
+        ax.add_patch(rect_a)
+    for x0 in [0, CAMPO_X - 5.5]:
+        rect_p = patches.Rectangle((x0, (CAMPO_Y-18.32)/2), 5.5, 18.32,
+                                    lw=lw, edgecolor=lc, facecolor='none', alpha=alpha_lines)
+        ax.add_patch(rect_p)
+    ax.plot(11, CAMPO_Y/2, 'o', color=lc, ms=3, alpha=alpha_lines)
+    ax.plot(CAMPO_X-11, CAMPO_Y/2, 'o', color=lc, ms=3, alpha=alpha_lines)
+    from matplotlib.patches import Arc
+    for cx, theta1, theta2 in [(11, -53, 53), (CAMPO_X-11, 127, 233)]:
+        arco = Arc((cx, CAMPO_Y/2), 18.3, 18.3,
+                   angle=0, theta1=theta1, theta2=theta2,
+                   color=lc, lw=lw, alpha=alpha_lines)
+        ax.add_patch(arco)
+    for x0 in [0 - 2.44, CAMPO_X]:
+        porteria = patches.Rectangle((x0, (CAMPO_Y-7.32)/2), 2.44, 7.32,
+                                      lw=lw, edgecolor=lc, facecolor='#0d2e1a', alpha=alpha_lines)
+        ax.add_patch(porteria)
+    ax.set_xlim(-3, CAMPO_X + 3)
+    ax.set_ylim(-3, CAMPO_Y + 3)
+    ax.set_aspect('equal')
+    ax.axis('off')
+
+
+# ─── MAPA DE CALOR ───────────────────────────────────────────────────────────
+
+def generar_heatmap(jugador, ax, titulo=True):
+    dibujar_campo(ax, alpha_lines=0.5)
+    xs = np.array(jugador.trayectoria_x)
+    ys = np.array(jugador.trayectoria_y)
+    xi = np.linspace(0, CAMPO_X, 80)
+    yi = np.linspace(0, CAMPO_Y, 55)
+    XX, YY = np.meshgrid(xi, yi)
+    if len(xs) > 10:
+        n_sample = max(200, int(len(xs) * 0.40))
+        idx = np.random.choice(len(xs), size=n_sample, replace=False)
+        xs_s, ys_s = xs[idx], ys[idx]
+        posiciones = np.vstack([xs_s, ys_s])
+        try:
+            kde = gaussian_kde(posiciones, bw_method=0.20)
+            ZZ = kde(np.vstack([XX.ravel(), YY.ravel()])).reshape(XX.shape)
+        except np.linalg.LinAlgError:
+            ZZ, _, _ = np.histogram2d(xs_s, ys_s, bins=30, range=[[0, CAMPO_X], [0, CAMPO_Y]])
+            ZZ = ZZ.T / np.max(ZZ)
+        ZZ = gaussian_filter(ZZ, sigma=1.5)
+        colores = [(0,0,0,0), (0,0,0.6,0.3), (0,0.5,0.8,0.6),
+                   (0.1,0.9,0.3,0.75), (1,0.9,0,0.85), (1,0.2,0,0.95)]
+        cmap = LinearSegmentedColormap.from_list("heatmap_futbol", colores)
+        ax.contourf(XX, YY, ZZ, levels=15, cmap=cmap, zorder=2)
+        zx, zy = jugador.zona_ref
+        ax.plot(zx, zy, 'w+', ms=10, mew=2, zorder=5, alpha=0.8)
+    if titulo:
+        params = ROLES[jugador.rol]
+        ax.set_title(
+            f"{jugador.nombre} · {jugador.rol}\n"
+            f"k1={params['k1']} · k2={params['k2']} · sprint={params['sprint']}m/s",
+            color='white', fontsize=8, pad=4,
+            fontfamily='monospace'
+        )
+
+
+# ─── MAPA xG ─────────────────────────────────────────────────────────────────
+
+def graficar_mapa_xg(ax, estado, titulo="Mapa xG — Expected Goals"):
+    dibujar_campo(ax, alpha_lines=0.6)
+    xi = np.linspace(CAMPO_X / 2, CAMPO_X, 60)
+    yi = np.linspace(0, CAMPO_Y, 40)
+    XX, YY = np.meshgrid(xi, yi)
+    ZZ = np.vectorize(calcular_xg)(XX, YY)
+    ZZ_suave = gaussian_filter(ZZ, sigma=1.5)
+    cmap_xg = LinearSegmentedColormap.from_list(
+        "xg", [(0,0,0,0), (0,0.4,0.8,0.15), (0,0.8,0.4,0.35),
+               (1,0.9,0,0.55), (1,0.2,0,0.80)]
+    )
+    ax.contourf(XX, YY, ZZ_suave, levels=12, cmap=cmap_xg, zorder=2)
+    for x_m, y_m, xg in estado.historial_xg_local:
+        size = 40 + xg * 300
+        ax.scatter(x_m, y_m, s=size, c=[[xg, 1-xg, 0.1]],
+                   edgecolors='white', linewidths=0.8, zorder=6, alpha=0.85)
+    for ev in estado.historial_eventos:
+        if ev["es_gol"] and ev["local"]:
+            ax.plot(ev["x_m"], ev["y_m"], '*', color='white',
+                    ms=12, zorder=8, markeredgecolor='gold', markeredgewidth=1)
+    sm = plt.cm.ScalarMappable(
+        cmap=LinearSegmentedColormap.from_list("xg2", ["#003399", "#00cc66", "#ffdd00", "#ff2200"]),
+        norm=plt.Normalize(0, 0.7)
+    )
+    sm.set_array([])
+    plt.colorbar(sm, ax=ax, fraction=0.025, pad=0.02, label="xG")
+    n_tiros = len(estado.historial_xg_local)
+    xg_total = sum(x[2] for x in estado.historial_xg_local)
+    goles    = estado.marcador_local
+    ax.set_title(
+        f"{titulo}\n"
+        f"Tiros: {n_tiros}  |  xG total: {xg_total:.2f}  |  Goles reales: {goles}  "
+        f"(★ = gol)",
+        color='white', fontsize=8, fontfamily='monospace', pad=4
+    )
+    eq_box = ax.inset_axes([0.01, 0.01, 0.52, 0.22])
+    eq_box.set_facecolor('#0a1220')
+    eq_box.patch.set_alpha(0.88)
+    eq_box.axis('off')
+    eq_box.text(0.05, 0.90,
+                r"$\mathrm{xG}(x,y) = \sigma(\beta_0 + \beta_1 d + \beta_2\,\theta)$",
+                transform=eq_box.transAxes, fontsize=7.5, color='#ffdd88', va='top')
+    eq_box.text(0.05, 0.52,
+                r"$d=\|p - p_{\mathrm{arco}}\|$"
+                r"$\;\;\theta=\arctan\!\left(\frac{r_p\,x_a}{d^2 - r_p^2}\right)$",
+                transform=eq_box.transAxes, fontsize=6.5, color='#aaccff', va='top')
+    eq_box.text(0.05, 0.18,
+                r"$\beta_0=0.80\;\;\beta_1=-0.12\;\;\beta_2=1.50$",
+                transform=eq_box.transAxes, fontsize=6.0, color='#88ffcc', va='top')
+
+
+def graficar_timeline_eventos(ax, estado):
+    ax.set_facecolor('#0d0d0d')
+    ax.tick_params(colors='white', labelsize=6)
+    for spine in ax.spines.values():
+        spine.set_edgecolor('#444')
+    colores_tipo = {
+        "pase_simple":    "#4fc3f7", "duelo_suelo":  "#ef9a9a",
+        "toque":          "#b0bec5", "duelo_aéreo":  "#ffcc80",
+        "pase_alto":      "#80deea", "pase_cabeza":  "#a5d6a7",
+        "tiro":           "#ff5252", "corner":       "#ce93d8",
+        "falta":          "#ffab40", "despeje":      "#78909c",
+        "tiro_libre":     "#ffd740", "centro":       "#40c4ff",
+        "saque_portería": "#69f0ae",
+    }
+    tipos_unicos = TIPOS_EVENTO
+    y_map = {t: i for i, t in enumerate(tipos_unicos)}
+    for ev in estado.historial_eventos:
+        t   = ev["tipo"]
+        min_ev = ev["minuto"]
+        y   = y_map[t]
+        col = colores_tipo.get(t, "white")
+        size = 60 if t == "tiro" else 15
+        ax.scatter(min_ev, y, s=size, color=col, alpha=0.7, zorder=3, edgecolors='none')
+        if ev["es_gol"]:
+            ax.scatter(min_ev, y, s=180, marker='*', color='gold',
+                       zorder=5, edgecolors='white', linewidths=0.5)
+    for g in estado.goles_local:
+        ax.axvline(g, color='gold', alpha=0.4, lw=1, zorder=1)
+    for g in estado.goles_visit:
+        ax.axvline(g, color='#ff6b6b', alpha=0.4, lw=1, zorder=1)
+    ax.set_yticks(range(len(tipos_unicos)))
+    ax.set_yticklabels(tipos_unicos, color='white', fontsize=6, fontfamily='monospace')
+    ax.set_xlabel("Minuto", color='white', fontsize=7)
+    ax.set_xlim(0, estado.duracion)
+    ax.set_ylim(-1, len(tipos_unicos))
+    ax.set_title(
+        f"Secuencia de eventos  |  Total: {len(estado.historial_eventos)} eventos  |  "
+        f"Resultado: {estado.marcador_local}–{estado.marcador_visit}",
+        color='white', fontsize=8, fontfamily='monospace'
+    )
+    ax.grid(axis='x', color='#333', lw=0.5, zorder=0)
+    eq_box = ax.inset_axes([0.75, 0.60, 0.24, 0.38])
+    eq_box.set_facecolor('#0a1220')
+    eq_box.patch.set_alpha(0.90)
+    eq_box.axis('off')
+    eq_box.text(0.05, 0.97, "Modelo LEM — Markov:",
+                transform=eq_box.transAxes, fontsize=6.5, color='#00e5ff',
+                va='top', fontweight='bold')
+    eq_box.text(0.05, 0.78,
+                r"$E_{i+1} \sim \mathbf{T}[E_i,\cdot]$",
+                transform=eq_box.transAxes, fontsize=8, color='#ffdd88', va='top')
+    eq_box.text(0.05, 0.55,
+                r"$\hat{e}_i = f(G_i,\, G_{i-1},\ldots,G_{i-n})$",
+                transform=eq_box.transAxes, fontsize=6.5, color='#aaccff', va='top')
+    eq_box.text(0.05, 0.32,
+                r"$\Delta t \sim \bar{t}_{tipo}\cdot\mathrm{Exp}(1)$",
+                transform=eq_box.transAxes, fontsize=7, color='#88ffcc', va='top')
+    eq_box.text(0.05, 0.12,
+                r"$\bigstar =$ gol   $\mid$   $|$ = minuto de gol",
+                transform=eq_box.transAxes, fontsize=6, color='gold', va='top')
+
+
+def graficar_estadisticas_eventos(ax, estado):
+    ax.set_facecolor('#0d0d0d')
+    tipos  = TIPOS_EVENTO
+    conteo = [estado.conteo_eventos[t] for t in tipos]
+    total  = max(sum(conteo), 1)
+    frecs  = [c / total * 100 for c in conteo]
+    frecs_ref = list(FREQ_EVENTO * 100)
+    y_pos = np.arange(len(tipos))
+    ax.barh(y_pos, frecs,     height=0.4, left=0,    color='#4fc3f7', alpha=0.8,
+            label='Simulado', zorder=3)
+    ax.barh(y_pos + 0.4, frecs_ref, height=0.4, left=0, color='#ff8a65', alpha=0.6,
+            label='Wyscout (ref.)', zorder=3)
+    ax.set_yticks(y_pos + 0.2)
+    ax.set_yticklabels(tipos, color='white', fontsize=6, fontfamily='monospace')
+    ax.set_xlabel("% de eventos", color='white', fontsize=7)
+    ax.tick_params(colors='white', labelsize=6)
+    ax.legend(fontsize=6, facecolor='#222', labelcolor='white', loc='lower right')
+    ax.set_title("Distribución de eventos vs. dataset Wyscout (Fig. 4 — LEM paper)",
+                 color='white', fontsize=8, fontfamily='monospace')
+    ax.grid(axis='x', color='#333', lw=0.5, zorder=0)
+    for spine in ax.spines.values():
+        spine.set_edgecolor('#444')
+    eq_box = ax.inset_axes([0.60, 0.72, 0.39, 0.26])
+    eq_box.set_facecolor('#0a1220')
+    eq_box.patch.set_alpha(0.90)
+    eq_box.axis('off')
+    eq_box.text(0.05, 0.95, "Cadena de Markov (LEM):",
+                transform=eq_box.transAxes, fontsize=7, color='#00e5ff',
+                va='top', fontweight='bold')
+    eq_box.text(0.05, 0.68,
+                r"$P(E_{i+1}\mid E_i) = \mathbf{T}[E_i,\, E_{i+1}]$",
+                transform=eq_box.transAxes, fontsize=8.5, color='#ffdd88', va='top')
+    eq_box.text(0.05, 0.35,
+                r"$\sum_{j} \mathbf{T}[i,j] = 1 \quad \forall\, i$",
+                transform=eq_box.transAxes, fontsize=7.5, color='#aaccff', va='top')
+    eq_box.text(0.05, 0.10,
+                r"$\Delta t_e \sim \bar{t}_e \cdot \mathrm{Exp}(1)$",
+                transform=eq_box.transAxes, fontsize=7.5, color='#88ffcc', va='top')
+
+
+# ─── FIGURA PRINCIPAL: VISTA TÁCTICA + 5 MAPAS DE CALOR ─────────────────────
+
+def graficar_resultados(jugadores, tactica, nombre_tactica):
+    plt.style.use('dark_background')
+    fig = plt.figure(figsize=(20, 14), facecolor='#0a0a0a')
+    fig.suptitle(
+        f"SIMULADOR DE MAPAS DE CALOR — TÁCTICA {nombre_tactica}  "
+        f"({tactica['descripcion']})\n"
+        f"Modelo EDO:  dx/dt = k1·(xb−x) + k2·(xd−x)   |   "
+        f"Integración: Euler  (dt={DT}s, T={T_TOTAL//60} min)",
+        color='white', fontsize=11, fontweight='bold', y=0.98,
+        fontfamily='monospace'
+    )
+
+    gs = gridspec.GridSpec(2, 5, figure=fig, hspace=0.38, wspace=0.18,
+                           top=0.93, bottom=0.03, left=0.03, right=0.97,
+                           height_ratios=[1.6, 1.0])
+
+    ax_global = fig.add_subplot(gs[0, :3])
+    dibujar_campo(ax_global, alpha_lines=0.7)
+
+    colores_rol = {
+        "Portero":   "#f5a623",
+        "Defensa":   "#4a90e2",
+        "Delantero": "#ff4444",
+    }
+    for j in jugadores:
+        xs = np.array(j.trayectoria_x[::50])
+        ys = np.array(j.trayectoria_y[::50])
+        color = colores_rol[j.rol]
+        ax_global.scatter(xs, ys, s=0.4, alpha=0.10, color=color, zorder=2)
+        ax_global.plot(*j.zona_ref, 'o', color=color, ms=10, zorder=5,
+                       markeredgecolor='white', markeredgewidth=0.8)
+        ax_global.annotate(
+            f"{j.nombre}\n({j.rol})",
+            j.zona_ref, textcoords="offset points",
+            xytext=(5, 4), fontsize=6.5, color='white', fontfamily='monospace'
+        )
+
+    from matplotlib.lines import Line2D
+    legend_elements = [
+        Line2D([0], [0], marker='o', color='w', markerfacecolor=colores_rol[r],
+               markersize=9, label=r, linestyle='None')
+        for r in colores_rol
+    ]
+    ax_global.legend(handles=legend_elements, loc='lower right',
+                     facecolor='#111', labelcolor='white', fontsize=8)
+    ax_global.set_title(
+        f"Vista táctica global — {tactica['descripcion']}",
+        color='white', fontsize=9, fontfamily='monospace'
+    )
+
+    ax_ley = fig.add_subplot(gs[0, 3:])
+    ax_ley.set_facecolor('#0a1a2a')
+    ax_ley.axis('off')
+
+    ax_ley.text(0.04, 0.97, "Modelo EDO por rol",
+                transform=ax_ley.transAxes, fontsize=9, color='#00e5ff',
+                va='top', fontweight='bold', fontfamily='monospace')
+    ax_ley.text(0.06, 0.88,
+                r"$\frac{dx}{dt} = k_1(x_b - x) + k_2(x_d - x)$",
+                transform=ax_ley.transAxes, fontsize=12, color='white', va='top')
+    ax_ley.text(0.06, 0.76,
+                r"$\frac{dy}{dt} = k_1(y_b - y) + k_2(y_d - y)$",
+                transform=ax_ley.transAxes, fontsize=12, color='white', va='top')
+    ax_ley.text(0.06, 0.65,
+                r"$(x_b, y_b)$: balón $\quad$ $(x_d, y_d)$: objetivo táctico",
+                transform=ax_ley.transAxes, fontsize=8.5, color='#aaddff', va='top')
+
+    ax_ley.axhline(0.60, color='#334', lw=0.8)
+    ax_ley.text(0.04, 0.57, "Portero (solo movimiento lateral)",
+                transform=ax_ley.transAxes, fontsize=9, color='#f5a623',
+                va='top', fontweight='bold', fontfamily='monospace')
+    ax_ley.text(0.06, 0.48,
+                r"$\frac{dx}{dt} = 0 \qquad \frac{dy}{dt} = k_1\,(y_b - y)$",
+                transform=ax_ley.transAxes, fontsize=10, color='white', va='top')
+
+    ax_ley.axhline(0.40, color='#334', lw=0.8)
+    ax_ley.text(0.04, 0.37, "Integración numérica — Euler",
+                transform=ax_ley.transAxes, fontsize=9, color='#00e5ff',
+                va='top', fontweight='bold', fontfamily='monospace')
+    ax_ley.text(0.06, 0.28,
+                rf"$x_{{t+\Delta t}} = x_t + \frac{{dx}}{{dt}}\,\Delta t"
+                rf"\qquad \Delta t = {DT}\,\mathrm{{s}}$",
+                transform=ax_ley.transAxes, fontsize=10, color='white', va='top')
+
+    ax_ley.axhline(0.20, color='#334', lw=0.8)
+    ax_ley.text(0.04, 0.17, "Parámetros por rol",
+                transform=ax_ley.transAxes, fontsize=9, color='#00e5ff',
+                va='top', fontweight='bold', fontfamily='monospace')
+    for i, (rol, p) in enumerate(ROLES.items()):
+        col = colores_rol[rol]
+        ax_ley.text(0.06, 0.10 - i * 0.065,
+                    f"{rol}:  k1={p['k1']}  k2={p['k2']}  sprint={p['sprint']} m/s",
+                    transform=ax_ley.transAxes, fontsize=8, color=col,
+                    va='top', fontfamily='monospace')
+
+    for idx, j in enumerate(jugadores):
+        ax_j = fig.add_subplot(gs[1, idx])
+        generar_heatmap(j, ax_j, titulo=True)
+
+    output_path = os.path.join(OUTPUT_DIR, "heatmaps_futbol.png")
+    plt.savefig(output_path, dpi=150, bbox_inches='tight', facecolor='#0a0a0a')
+    print(f"\n  ✓ Figura guardada: {output_path}")
+    plt.close()
+
+
+# ─── EXTRACCIÓN DE FRAME ALEATORIO DESDE SIMULACIÓN REAL ─────────────────────
+
+def extraer_frame_aleatorio(jugadores):
+    """
+    Selecciona un instante aleatorio de la simulación y extrae las
+    posiciones reales de cada jugador y el balón en ese frame.
+
+    Retorna un dict con la estructura necesaria para graficar_snapshot_edo:
+      {
+        rol: { "pos": np.array([x, y]), "obj": np.array([xd, yd]),
+               "nombre": str, "snap_step": int, "minuto": float }
+      }
+    y la posición del balón en ese instante.
+    """
+    # Tomamos el portero como referencia (tiene el menor número de snapshots
+    # posibles si difieren, pero en la práctica todos guardan igual cantidad)
+    n_snaps = len(jugadores[0].snapshots)
+    if n_snaps == 0:
+        raise RuntimeError("No hay snapshots registrados — aumenta N_STEPS o reduce el intervalo.")
+
+    # Escoge un índice de snapshot al azar, evitando los primeros y últimos 5%
+    margen = max(1, n_snaps // 20)
+    idx_snap = int(np.random.randint(margen, n_snaps - margen))
+
+    # Recoge posiciones de cada jugador en ese frame
+    # Los snapshots tienen el mismo índice porque todos se guardan en el mismo step
+    snap_step, _, _, bx, by = jugadores[0].snapshots[idx_snap]
+    balon = np.array([bx, by])
+    minuto = snap_step * DT / 60.0
+
+    frame = {}
+    for j in jugadores:
+        step_j, px, py, _, _ = j.snapshots[idx_snap]
+        frame[j.rol] = {
+            "pos":    np.array([px, py]),
+            "obj":    j.objetivo_tactico.copy(),
+            "nombre": j.nombre,
+            "snap_step": snap_step,
+            "minuto": minuto,
+        }
+
+    return frame, balon, minuto
+
+
+# ─── CÁLCULO DE DERIVADAS (idéntico al original) ─────────────────────────────
+
+def _calcular_derivadas_frame(rol, pos, obj, balon):
+    """Calcula dx/dt y dy/dt para un rol y posición dados."""
+    p  = ROLES[rol]
+    k1, k2, sprint = p["k1"], p["k2"], p["sprint"]
+    xb, yb = balon
+    xd, yd = obj
+    x,  y  = pos
+
+    if rol == "Portero":
+        dx, dy = 0.0, k1 * (yb - y)
+    else:
+        dx = k1 * (xb - x) + k2 * (xd - x)
+        dy = k1 * (yb - y) + k2 * (yd - y)
+
+    dx_b = k1 * (xb - x)
+    dy_b = k1 * (yb - y)
+    dx_t = k2 * (xd - x)
+    dy_t = k2 * (yd - y)
+
+    speed = np.sqrt(dx**2 + dy**2)
+    if speed > sprint:
+        dx *= sprint / speed
+        dy *= sprint / speed
+
+    return {
+        "dx": dx, "dy": dy,
+        "dx_b": dx_b, "dy_b": dy_b,
+        "dx_t": dx_t, "dy_t": dy_t,
+        "speed": min(speed, sprint),
+    }
+
+
+def _flecha_snapshot(ax, origen, delta, color, lw=2, scale=1.0, estilo='-'):
+    if np.linalg.norm(delta) < 0.01:
+        return
+    ax.annotate("",
+        xy=origen + delta * scale,
+        xytext=origen,
+        arrowprops=dict(arrowstyle="-|>", color=color, lw=lw,
+                        alpha=0.9, linestyle=estilo, mutation_scale=10)
+    )
+
+
+# ─── SNAPSHOT EDO — FRAME ALEATORIO DE LA SIMULACIÓN ─────────────────────────
+
+def graficar_snapshot_edo(jugadores):
+    """
+    Genera la figura de verificación de las EDOs usando un frame
+    aleatorio extraído de la simulación real.  Cada llamada produce
+    un instante diferente: posiciones, balón y vectores varían.
+    """
+    import matplotlib.patches as mpatches
+
+    # ── 1. Extraer frame aleatorio ────────────────────────────────────────
+    frame, balon, minuto = extraer_frame_aleatorio(jugadores)
+
+    # Para el panel global solo mostramos los tres roles canónicos
+    # (si hay 2 defensas o 2 delanteros, usamos el primero encontrado)
+    roles_canon = ["Portero", "Defensa", "Delantero"]
+    # Puede haber roles duplicados → construimos un sub-dict con uno por rol
+    frame_canon = {}
+    for rol in roles_canon:
+        if rol in frame:
+            frame_canon[rol] = frame[rol]
+
+    minuto_str = f"{int(minuto):02d}:{int((minuto % 1) * 60):02d}"
+
+    plt.style.use('dark_background')
+    fig = plt.figure(figsize=(20, 14), facecolor='#080e18')
+    fig.suptitle(
+        f"SNAPSHOT  t = {minuto_str} min  —  Verificación de las EDOs por rol\n"
+        r"$\frac{dx}{dt} = k_1(x_b - x) + k_2(x_d - x)$"
+        "       Vectores de velocidad instantánea para cada rol"
+        f"       [frame #{frame_canon[roles_canon[0]]['snap_step']}  —  posiciones de la simulación real]",
+        color='white', fontsize=12, fontweight='bold',
+        fontfamily='monospace', y=0.99
+    )
+
+    gs = gridspec.GridSpec(2, 3, figure=fig,
+                           height_ratios=[2.2, 1.6],
+                           hspace=0.35, wspace=0.25,
+                           top=0.93, bottom=0.03, left=0.03, right=0.97)
+
+    # ── Vista global del campo con vectores ───────────────────────────────
+    ax_campo = fig.add_subplot(gs[0, :])
+    dibujar_campo(ax_campo, alpha_lines=0.55)
+
+    ax_campo.plot(*balon, 'o', color='white', ms=14, zorder=10,
+                  markeredgecolor='#cccc00', markeredgewidth=2)
+    ax_campo.annotate("BALÓN\n({:.1f}, {:.1f})".format(*balon),
+                      balon, textcoords="offset points", xytext=(8, 8),
+                      color='#ffee44', fontsize=8, fontfamily='monospace',
+                      fontweight='bold')
+
+    ESCALA_CAMPO = 4.5
+    for rol, data in frame_canon.items():
+        pos = data["pos"]
+        obj = data["obj"]
+        der = _calcular_derivadas_frame(rol, pos, obj, balon)
+        color = ROLES[rol]["color"]
+
+        ax_campo.plot(*pos, 'o', color=color, ms=11, zorder=8,
+                      markeredgecolor='white', markeredgewidth=0.8)
+        ax_campo.annotate(f"{data['nombre']}\n({rol})", pos,
+                          textcoords="offset points",
+                          xytext=(5, 4), fontsize=7, color='white',
+                          fontfamily='monospace')
+        _flecha_snapshot(ax_campo, pos, np.array([der["dx"], der["dy"]]),
+                         color=color, scale=ESCALA_CAMPO, lw=2.5)
+        ax_campo.plot([pos[0], obj[0]], [pos[1], obj[1]],
+                      '--', color=color, alpha=0.25, lw=0.8, zorder=3)
+        ax_campo.plot([pos[0], balon[0]], [pos[1], balon[1]],
+                      ':', color='#ffee44', alpha=0.18, lw=0.8, zorder=3)
+
+    leg_items = [
+        mpatches.Patch(color='#aaffaa', label='→  Vector resultante  dx/dt, dy/dt'),
+        mpatches.Patch(color='#ffee44', alpha=0.4, label='⋯  Línea al balón'),
+        mpatches.Patch(color='white',   alpha=0.3, label='--  Línea al objetivo táctico'),
+    ]
+    ax_campo.legend(handles=leg_items, loc='lower right',
+                    facecolor='#111', labelcolor='white', fontsize=8,
+                    framealpha=0.85)
+    ax_campo.set_title(
+        f"Vista global — Vectores de velocidad instantánea  t={minuto_str}  "
+        "(escala aumentada para visibilidad)",
+        color='white', fontsize=9, fontfamily='monospace', pad=6
+    )
+
+    # ── Detalles por rol (fila inferior, un panel por rol) ────────────────
+    for idx, rol in enumerate(roles_canon):
+        data  = frame_canon[rol]
+        pos   = data["pos"]
+        obj   = data["obj"]
+        der   = _calcular_derivadas_frame(rol, pos, obj, balon)
+        color = ROLES[rol]["color"]
+        p     = ROLES[rol]
+
+        ax = fig.add_subplot(gs[1, idx])
+        ax.set_facecolor('#0d1a2a')
+        ax.set_aspect('equal')
+
+        ZOOM = 22
+        ax.set_xlim(pos[0] - ZOOM, pos[0] + ZOOM)
+        ax.set_ylim(pos[1] - ZOOM, pos[1] + ZOOM)
+        ax.axis('off')
+
+        ax.add_patch(plt.Rectangle(
+            (pos[0]-ZOOM, pos[1]-ZOOM), ZOOM*2, ZOOM*2,
+            lw=1, edgecolor='#1a3a5a', facecolor='#0d1e0d', zorder=0
+        ))
+        ax.axhline(pos[1], color='#1a3a2a', lw=0.5, zorder=1)
+        ax.axvline(pos[0], color='#1a3a2a', lw=0.5, zorder=1)
+
+        ESCALA_DET = 12
+        brel = balon - pos
+        brel_clip = brel / max(np.linalg.norm(brel), 1) * min(np.linalg.norm(brel), ZOOM*0.75)
+        ax.plot(*(pos + brel_clip), 'o', color='white', ms=10, zorder=8,
+                markeredgecolor='#cccc00', markeredgewidth=1.5)
+        ax.annotate("Balón\n({:.0f},{:.0f})".format(*balon),
+                    pos + brel_clip, textcoords="offset points",
+                    xytext=(4, 4), fontsize=5.5, color='#ffee44',
+                    fontfamily='monospace')
+
+        orel = obj - pos
+        orel_norm = np.linalg.norm(orel)
+        if orel_norm > 0.5:
+            orel_clip = orel / orel_norm * min(orel_norm, ZOOM*0.72)
+            ax.plot(*(pos + orel_clip), 's', color=color, ms=8, zorder=7,
+                    alpha=0.7, markeredgecolor='white', markeredgewidth=0.8)
+            ax.annotate("Obj. táctico\n({:.0f},{:.0f})".format(*obj),
+                        pos + orel_clip, textcoords="offset points",
+                        xytext=(-4, -14), fontsize=5.0, color=color,
+                        fontfamily='monospace', alpha=0.9)
+
+        ax.plot(*pos, 'o', color=color, ms=13, zorder=10,
+                markeredgecolor='white', markeredgewidth=1.2)
+
+        vb = np.array([der["dx_b"], der["dy_b"]])
+        if np.linalg.norm(vb) > 0.01 and rol != "Portero":
+            _flecha_snapshot(ax, pos, vb, color='#4fc3f7',
+                             scale=ESCALA_DET, lw=1.8, estilo='--')
+
+        vt = np.array([der["dx_t"], der["dy_t"]])
+        if np.linalg.norm(vt) > 0.01:
+            _flecha_snapshot(ax, pos, vt, color='#69f0ae',
+                             scale=ESCALA_DET, lw=1.8, estilo='--')
+
+        vr = np.array([der["dx"], der["dy"]])
+        _flecha_snapshot(ax, pos, vr, color=color, scale=ESCALA_DET, lw=3.0)
+
+        eq_x = pos[0] - ZOOM + 0.5
+        eq_y = pos[1] + ZOOM * 0.38
+
+        if rol == "Portero":
+            lines = [
+                ("dx/dt = 0",                                              '#aaccff'),
+                ("dy/dt = k1·(yb-y)",                                      '#aaccff'),
+                (f"     = {p['k1']}·({balon[1]:.1f}-{pos[1]:.1f})",       '#ffdd88'),
+                (f"     = {der['dy']:+.3f} m/s",                           '#88ffcc'),
+                (f"|v| = {der['speed']:.3f} m/s",                          'white'),
+            ]
+        else:
+            lines = [
+                ("dx/dt = k1(xb-x)+k2(xd-x)",                             '#aaccff'),
+                (f"  k1({balon[0]:.1f}-{pos[0]:.1f})"
+                 f"+k2({obj[0]:.1f}-{pos[0]:.1f})",                       '#ffdd88'),
+                (f"  = {der['dx_b']:+.3f} + {der['dx_t']:+.3f}"
+                 f" = {der['dx']:+.3f}",                                   '#88ffcc'),
+                (f"dy/dt= {der['dy_b']:+.3f}+{der['dy_t']:+.3f}"
+                 f" = {der['dy']:+.3f}",                                   '#88ffcc'),
+                (f"|v| = {der['speed']:.3f} m/s"
+                 f"  (max {p['sprint']})",                                 'white'),
+            ]
+
+        for li, (txt, col) in enumerate(lines):
+            ax.text(eq_x, eq_y - li * ZOOM * 0.155, txt,
+                    fontsize=5.0, color=col, fontfamily='monospace',
+                    va='top', zorder=12,
+                    bbox=dict(facecolor='#080e18', alpha=0.75,
+                              pad=1, edgecolor='none'))
+
+        ax.set_title(
+            f"{data['nombre']} · {rol}\n"
+            f"k1={p['k1']}  k2={p['k2']}  sprint={p['sprint']}m/s\n"
+            f"pos=({pos[0]:.1f}, {pos[1]:.1f})  t={minuto_str}",
+            color=color, fontsize=8, fontfamily='monospace', pad=4,
+            fontweight='bold'
+        )
+
+    legend_ax = fig.add_axes([0.03, 0.005, 0.94, 0.022])
+    legend_ax.axis('off')
+    legend_ax.set_facecolor('#080e18')
+    leyenda_items = [
+        ("━━  Vector resultante  dx/dt, dy/dt  (color del rol)", '#ffffff'),
+        ("╌╌  Componente balón   k1·(xb−x)",                    '#4fc3f7'),
+        ("╌╌  Componente táctica  k2·(xd−x)",                   '#69f0ae'),
+        ("●  Jugador      ●  Balón      ■  Objetivo táctico",    '#cccccc'),
+    ]
+    for i, (txt, col) in enumerate(leyenda_items):
+        legend_ax.text(0.01 + i * 0.25, 0.5, txt, color=col,
+                       fontsize=7.5, fontfamily='monospace',
+                       va='center', transform=legend_ax.transAxes)
+
+    output_path = os.path.join(OUTPUT_DIR, "snapshot_edo_partido.png")
+    plt.savefig(output_path, dpi=160, bbox_inches='tight', facecolor='#080e18')
+    print(f"  ✓ Figura guardada: {output_path}  (t={minuto_str}, frame #{frame_canon[roles_canon[0]]['snap_step']})")
+    plt.close()
+
+
+# ─── ENTRADA PRINCIPAL ───────────────────────────────────────────────────────
+
+def main():
+    print("=" * 60)
+    print("  SIMULADOR DE MAPAS DE CALOR — FÚTBOL")
+    print("  Roles: Portero · Defensa · Delantero  (según informe)")
+    print("  Alineación: 1 Portero + 2 Defensas + 2 Delanteros")
+    print("  Modelo: EDO determinista por rol")
+    print("  dx/dt = k1*(xb-x) + k2*(xd-x)")
+    print("  + Eventos discretos (LEM — Mendes-Neves et al., 2024)")
+    print("  + xG por posición (logístico calibrado con Fig. 9)")
+    print("=" * 60)
+
+    # ── 1. Simulación de movimiento (EDO determinista por rol) ──────────
+    jugadores, tactica = simular_partido("1-2-2")
+
+    print("\n  Generando mapas de calor (KDE gaussiano)...")
+    graficar_resultados(jugadores, tactica, "1-2-2")
+
+    # ── 2. Simulación de eventos discretos (LEM) ────────────────────────
+    print("\n  Simulando secuencia de eventos (cadena de Markov LEM)...")
+    estado = EstadoPartido(duracion_minutos=90)
+    estado.simular_partido_completo()
+
+    res = estado.resumen()
+    print(f"\n  Resultado final: {res['marcador']}")
+    print(f"  Total eventos  : {res['total_eventos']}")
+    print(f"  Tiros local    : {res['tiros_local']}  |  xG local: {res['xg_local']}")
+    print(f"  Tiros visitante: {res['tiros_visit']}  |  xG visit: {res['xg_visit']}")
+    print(f"  Top-3 eventos  : " + ", ".join(
+        f"{k}({v})" for k, v in sorted(
+            res['conteo_eventos'].items(), key=lambda x: -x[1])[:3]))
+
+    # ── 3. Figura de eventos + xG ────────────────────────────────────────
+    print("\n  Generando figura de eventos y mapa xG...")
+    plt.style.use('dark_background')
+    fig3 = plt.figure(figsize=(22, 14), facecolor='#0a0a0a')
+    fig3.suptitle(
+        "MODELO DE EVENTOS DISCRETOS + xG — Inspirado en LEM (Mendes-Neves et al., 2024)\n"
+        "Cadena de Markov sobre 13 tipos de evento  |  "
+        f"xG = σ(β₀ + β₁·dist + β₂·ángulo)  |  Resultado: {res['marcador']}",
+        color='white', fontsize=11, fontweight='bold',
+        fontfamily='monospace', y=0.98
+    )
+    gs3 = gridspec.GridSpec(2, 2, figure=fig3,
+                            hspace=0.38, wspace=0.18,
+                            top=0.92, bottom=0.04, left=0.04, right=0.97)
+    ax_xg = fig3.add_subplot(gs3[0, 0])
+    graficar_mapa_xg(ax_xg, estado, titulo="Mapa xG — Equipo Local")
+    ax_xg2 = fig3.add_subplot(gs3[0, 1])
+    estado_v = type('obj', (object,), {
+        'historial_xg_local': [(CAMPO_X - x, y, xg)
+                                for x, y, xg in estado.historial_xg_visit],
+        'marcador_local': estado.marcador_visit,
+        'goles_local': estado.goles_visit,
+        'historial_eventos': [
+            {**ev, 'local': True, 'x_m': CAMPO_X - ev['x_m']}
+            for ev in estado.historial_eventos if ev.get('es_gol') and not ev['local']
+        ],
+    })()
+    graficar_mapa_xg(ax_xg2, estado_v, titulo="Mapa xG — Equipo Visitante")
+    ax_tl = fig3.add_subplot(gs3[1, :])
+    graficar_timeline_eventos(ax_tl, estado)
+    output_path3 = os.path.join(OUTPUT_DIR, "eventos_xg.png")
+    plt.savefig(output_path3, dpi=150, bbox_inches='tight', facecolor='#0a0a0a')
+    print(f"  ✓ Figura guardada: {output_path3}")
+    plt.close()
+
+    # ── 4. Distribución de eventos vs. Wyscout ───────────────────────────
+    print("  Generando distribución de eventos vs. referencia Wyscout...")
+    fig4, ax_dist = plt.subplots(figsize=(12, 7), facecolor='#0a0a0a')
+    fig4.patch.set_facecolor('#0a0a0a')
+    graficar_estadisticas_eventos(ax_dist, estado)
+    output_path4 = os.path.join(OUTPUT_DIR, "distribucion_eventos.png")
+    plt.savefig(output_path4, dpi=150, bbox_inches='tight', facecolor='#0a0a0a')
+    print(f"  ✓ Figura guardada: {output_path4}")
+    plt.close()
+
+    # ── 5. Snapshot EDO — frame aleatorio de la simulación real ──────────
+    print("\n  Generando snapshot EDO (frame aleatorio de la simulación real)...")
+    graficar_snapshot_edo(jugadores)
+
+    print("\n  ✓ Simulación completada exitosamente.")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()
